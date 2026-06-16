@@ -9,6 +9,10 @@ import SwiftUI
 
 @main
 struct ContinuityMacApp: App {
+    init() {
+        AppDIContainer.registerDependencies()
+    }
+    
     var body: some Scene {
         WindowGroup {
             ContentView()
