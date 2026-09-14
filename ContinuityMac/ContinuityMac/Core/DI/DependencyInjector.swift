@@ -1,31 +1,36 @@
 import Foundation
 
 /// Dependency Injection Container protocol defining registration and resolution of dependencies.
-public protocol DependencyResolver {
+public protocol DependencyResolver: Sendable {
     func resolve<T>(_ type: T.Type) -> T
 }
 
 /// Main App Dependency Container.
-/// Follows the Service Locator / Registry pattern to manage clean dependency lifecycles.
-public final class DependencyContainer: DependencyResolver {
+/// Thread-safe registry to manage clean dependency lifecycles.
+public final class DependencyContainer: DependencyResolver, @unchecked Sendable {
     public static let shared = DependencyContainer()
     
     private var factories = [String: () -> Any]()
     private var cache = [String: Any]()
+    private let lock = NSRecursiveLock()
     
     private init() {}
     
     /// Registers a dependency factory.
     public func register<T>(_ type: T.Type, factory: @escaping () -> T) {
+        lock.lock()
+        defer { lock.unlock() }
         let key = String(reflecting: type)
         factories[key] = factory
     }
     
     /// Resolves and returns the requested dependency type.
     public func resolve<T>(_ type: T.Type) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        
         let key = String(reflecting: type)
         
-        // Return cached instance if available (Singleton behavior fallback or cached scope)
         if let cached = cache[key] as? T {
             return cached
         }
@@ -41,6 +46,8 @@ public final class DependencyContainer: DependencyResolver {
     
     /// Clears cached dependencies (useful for testing or teardown).
     public func clearCache() {
+        lock.lock()
+        defer { lock.unlock() }
         cache.removeAll()
     }
 }

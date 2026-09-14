@@ -2,45 +2,49 @@ import Foundation
 import Combine
 import CoreBluetooth
 
-/// Production implementation of BleAdvertiser and GATT Server using CBPeripheralManager, isolated to @MainActor.
+/// Production implementation of BleAdvertiser and GATT Server conforming to Protocol V2.
 @MainActor
 public final class BleAdvertiserImpl: NSObject, BleAdvertiser {
     private let bluetoothStateSubject = CurrentValueSubject<BluetoothState, Never>(.unknown)
     private let isAdvertisingSubject = CurrentValueSubject<Bool, Never>(false)
     private let subscribedCentralsCountSubject = CurrentValueSubject<Int, Never>(0)
+    private let clientFrameSubject = PassthroughSubject<ClientFrameEvent, Never>()
+    private let centralEventSubject = PassthroughSubject<CentralEvent, Never>()
     private let receivedWriteMessageSubject = PassthroughSubject<String, Never>()
     private let errorSubject = PassthroughSubject<Error, Never>()
     
     public var bluetoothStatePublisher: AnyPublisher<BluetoothState, Never> {
         bluetoothStateSubject.eraseToAnyPublisher()
     }
-    
     public var isAdvertisingPublisher: AnyPublisher<Bool, Never> {
         isAdvertisingSubject.eraseToAnyPublisher()
     }
-    
     public var subscribedCentralsCountPublisher: AnyPublisher<Int, Never> {
         subscribedCentralsCountSubject.eraseToAnyPublisher()
     }
-    
+    public var clientFramePublisher: AnyPublisher<ClientFrameEvent, Never> {
+        clientFrameSubject.eraseToAnyPublisher()
+    }
+    public var centralEventPublisher: AnyPublisher<CentralEvent, Never> {
+        centralEventSubject.eraseToAnyPublisher()
+    }
+    public var errorPublisher: AnyPublisher<Error, Never> {
+        errorSubject.eraseToAnyPublisher()
+    }
     public var receivedWriteMessagePublisher: AnyPublisher<String, Never> {
         receivedWriteMessageSubject.eraseToAnyPublisher()
     }
     
-    public var errorPublisher: AnyPublisher<Error, Never> {
-        errorSubject.eraseToAnyPublisher()
-    }
-    
     private var peripheralManager: CBPeripheralManager?
-    private var subscribedCentrals = Set<CBCentral>()
-    private var activeWriteBuffers: [UUID: Data] = [:]
+    private var subscribedCentrals = [UUID: CBCentral]()
+    private var reassemblers = [UUID: FrameReassembler]()
+    private var outgoingQueues = [UUID: [Data]]()
     
     private var writeCharacteristic: CBMutableCharacteristic?
     private var notifyCharacteristic: CBMutableCharacteristic?
     
     public override init() {
         super.init()
-        // Initialize peripheral manager on the main queue
         self.peripheralManager = CBPeripheralManager(delegate: self, queue: nil)
         print("[BLE] Peripheral Manager Created")
     }
@@ -52,25 +56,11 @@ public final class BleAdvertiserImpl: NSObject, BleAdvertiser {
             return
         }
         
-        guard let adUUID = UUID(uuidString: advertisingIdentifier) else {
-            let error = NSError(domain: "BleAdvertiser", code: -2, userInfo: [NSLocalizedDescriptionKey: "Invalid advertising identifier."])
-            errorSubject.send(error)
-            return
-        }
-        
-        let uuidData = withUnsafeBytes(of: adUUID.uuid) { Data($0) }
-        
-        // Pack manufacturer data: 2 bytes 0xFFFF + 16 bytes UUID
-        var manufacturerData = Data()
-        manufacturerData.append(0xFF)
-        manufacturerData.append(0xFF)
-        manufacturerData.append(uuidData)
-        
         let serviceUUID = CBUUID(string: serviceUUIDString)
         
+        // Protocol V2: Advertise ONLY the Service UUID (no manufacturer data)
         let adData: [String: Any] = [
-            CBAdvertisementDataServiceUUIDsKey: [serviceUUID],
-            CBAdvertisementDataManufacturerDataKey: manufacturerData
+            CBAdvertisementDataServiceUUIDsKey: [serviceUUID]
         ]
         
         peripheralManager?.startAdvertising(adData)
@@ -81,12 +71,55 @@ public final class BleAdvertiserImpl: NSObject, BleAdvertiser {
         isAdvertisingSubject.send(false)
     }
     
+    public func sendFrame(_ frame: ProtocolFrame, to centralId: UUID) {
+        guard let central = subscribedCentrals[centralId],
+              let _ = notifyCharacteristic else {
+            print("[BLE] Cannot send frame: Central \(centralId) not subscribed")
+            return
+        }
+        
+        let encodedData = frame.encode()
+        let maxChunkSize = min(central.maximumUpdateValueLength, 512)
+        var chunks = [Data]()
+        var offset = 0
+        
+        while offset < encodedData.count {
+            let chunkSize = min(maxChunkSize, encodedData.count - offset)
+            let chunk = encodedData.subdata(in: offset..<(offset + chunkSize))
+            chunks.append(chunk)
+            offset += chunkSize
+        }
+        
+        var existingQueue = outgoingQueues[centralId] ?? []
+        existingQueue.append(contentsOf: chunks)
+        outgoingQueues[centralId] = existingQueue
+        
+        drainQueue(for: centralId)
+    }
+    
     public func sendNotification(message: String) {
+        // Legacy fallback
         guard let notifyChar = notifyCharacteristic,
               let data = message.data(using: .utf8) else { return }
-        
-        // Broadcast updates to all subscribed GATT clients
         peripheralManager?.updateValue(data, for: notifyChar, onSubscribedCentrals: nil)
+    }
+    
+    private func drainQueue(for centralId: UUID) {
+        guard let central = subscribedCentrals[centralId],
+              let notifyChar = notifyCharacteristic,
+              let peripheral = peripheralManager else { return }
+        
+        while var queue = outgoingQueues[centralId], !queue.isEmpty {
+            let chunk = queue[0]
+            let success = peripheral.updateValue(chunk, for: notifyChar, onSubscribedCentrals: [central])
+            if success {
+                queue.removeFirst()
+                outgoingQueues[centralId] = queue
+            } else {
+                // Transmit queue full; wait for peripheralManagerIsReady
+                break
+            }
+        }
     }
 }
 
@@ -94,46 +127,29 @@ public final class BleAdvertiserImpl: NSObject, BleAdvertiser {
 extension BleAdvertiserImpl: CBPeripheralManagerDelegate {
     
     public func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
-        let stateString: String
-        switch peripheral.state {
-        case .unknown: stateString = "unknown"
-        case .resetting: stateString = "resetting"
-        case .unsupported: stateString = "unsupported"
-        case .unauthorized: stateString = "unauthorized"
-        case .poweredOff: stateString = "poweredOff"
-        case .poweredOn: stateString = "poweredOn"
-        @unknown default: stateString = "unknown"
-        }
-        print("[BLE] State Changed: \(stateString)")
-        
         let mappedState: BluetoothState
         switch peripheral.state {
         case .poweredOn:
             mappedState = .poweredOn
             
-            // Publish the GATT service database on power state success
-            let serviceUUID = CBUUID(string: "4F101A2B-3C4D-5E6F-7A8B-9C0D1E2F3A4B")
-            let service = CBMutableService(type: serviceUUID, primary: true)
+            // Register GATT Service Database
+            let service = CBMutableService(type: ProtocolConstants.serviceUUID, primary: true)
             
-            let writeUUID = CBUUID(string: "4F101A2C-3C4D-5E6F-7A8B-9C0D1E2F3A4B")
             let writeChar = CBMutableCharacteristic(
-                type: writeUUID,
+                type: ProtocolConstants.writeUUID,
                 properties: [.write, .writeWithoutResponse],
                 value: nil,
                 permissions: [.writeable]
             )
             self.writeCharacteristic = writeChar
-            print("[BLE] Characteristic Registered: \(writeUUID.uuidString)")
             
-            let notifyUUID = CBUUID(string: "4F101A2D-3C4D-5E6F-7A8B-9C0D1E2F3A4B")
             let notifyChar = CBMutableCharacteristic(
-                type: notifyUUID,
+                type: ProtocolConstants.notifyUUID,
                 properties: [.notify],
                 value: nil,
                 permissions: [.readable]
             )
             self.notifyCharacteristic = notifyChar
-            print("[BLE] Characteristic Registered: \(notifyUUID.uuidString)")
             
             service.characteristics = [writeChar, notifyChar]
             peripheralManager?.removeAllServices()
@@ -164,66 +180,59 @@ extension BleAdvertiserImpl: CBPeripheralManagerDelegate {
         }
     }
     
-    public func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
-        if let error = error {
-            print("[BLE] Service Registration Failed: \(error.localizedDescription)")
-        } else {
-            print("[BLE] Service Registered: \(service.uuid.uuidString)")
-        }
-    }
-    
     public func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
         if characteristic.uuid == notifyCharacteristic?.uuid {
-            subscribedCentrals.insert(central)
+            let centralId = central.identifier
+            subscribedCentrals[centralId] = central
             subscribedCentralsCountSubject.send(subscribedCentrals.count)
+            centralEventSubject.send(.subscribed(centralId))
+            print("[BLE] Central Subscribed: \(centralId)")
         }
     }
     
     public func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
         if characteristic.uuid == notifyCharacteristic?.uuid {
-            subscribedCentrals.remove(central)
+            let centralId = central.identifier
+            subscribedCentrals.removeValue(forKey: centralId)
+            reassemblers.removeValue(forKey: centralId)
+            outgoingQueues.removeValue(forKey: centralId)
             subscribedCentralsCountSubject.send(subscribedCentrals.count)
+            centralEventSubject.send(.unsubscribed(centralId))
+            print("[BLE] Central Unsubscribed: \(centralId)")
+        }
+    }
+    
+    public func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
+        for centralId in outgoingQueues.keys {
+            drainQueue(for: centralId)
         }
     }
     
     public func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
         for request in requests {
-            if request.characteristic.uuid == writeCharacteristic?.uuid {
-                let centralId = request.central.identifier
-                var buffer = activeWriteBuffers[centralId] ?? Data()
-                
-                if request.offset == 0 {
-                    buffer = request.value ?? Data()
-                } else {
-                    if let value = request.value {
-                        buffer.append(value)
-                    }
+            // Respond to every write request immediately
+            peripheral.respond(to: request, withResult: .success)
+            
+            guard request.characteristic.uuid == writeCharacteristic?.uuid,
+                  let data = request.value else { continue }
+            
+            let centralId = request.central.identifier
+            let reassembler = reassemblers[centralId] ?? FrameReassembler()
+            reassemblers[centralId] = reassembler
+            
+            do {
+                let frames = try reassembler.append(data)
+                for frame in frames {
+                    receivedWriteMessageSubject.send("Received V2 Frame: type 0x\(String(format: "%02X", frame.type)), payload length \(frame.payload.count)")
+                    clientFrameSubject.send(ClientFrameEvent(centralId: centralId, frame: frame))
                 }
-                activeWriteBuffers[centralId] = buffer
-            }
-        }
-        
-        // Respond to the client's write request transaction
-        if let firstRequest = requests.first {
-            peripheral.respond(to: firstRequest, withResult: .success)
-        }
-        
-        // Attempt parsing of the assembled byte buffers for each request
-        for request in requests {
-            if request.characteristic.uuid == writeCharacteristic?.uuid {
-                let centralId = request.central.identifier
-                guard let buffer = activeWriteBuffers[centralId] else { continue }
-                
-                if let stringPayload = String(data: buffer, encoding: .utf8) {
-                    let trimmedPayload = stringPayload.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let isEphemeralKey = !trimmedPayload.contains(":") && trimmedPayload.count == 44
-                    let isAuthComplete = trimmedPayload.hasPrefix("auth:") && trimmedPayload.split(separator: ":").count >= 6
-                    
-                    if isEphemeralKey || isAuthComplete {
-                        receivedWriteMessageSubject.send(trimmedPayload)
-                        activeWriteBuffers.removeValue(forKey: centralId)
-                    }
-                }
+            } catch {
+                print("[BLE] Frame reassembly error for central \(centralId): \(error.localizedDescription)")
+                reassembler.reset()
+                // Send framing error frame
+                let errorPayload = ErrorMessage(errorCode: .malformedMessage).encode()
+                let errorFrame = ProtocolFrame(type: ProtocolConstants.MessageType.error.rawValue, payload: errorPayload)
+                sendFrame(errorFrame, to: centralId)
             }
         }
     }

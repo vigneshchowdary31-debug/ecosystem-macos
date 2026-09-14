@@ -9,13 +9,25 @@ import SwiftUI
 
 @main
 struct ContinuityMacApp: App {
+    private let isRunningTests: Bool
+    
     init() {
-        AppDIContainer.registerDependencies()
+        let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+        self.isRunningTests = isTesting
+        if !isTesting {
+            AppDIContainer.registerDependencies()
+        }
     }
     
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            if isRunningTests {
+                EmptyView()
+            } else {
+                ContentView()
+            }
         }
     }
 }
+

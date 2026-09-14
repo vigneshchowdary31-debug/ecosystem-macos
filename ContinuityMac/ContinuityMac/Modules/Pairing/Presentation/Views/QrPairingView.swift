@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// A premium fullscreen QR pairing view that displays the local device identity payload
-/// for companion Android devices to scan and connect, compliant with Apple HIG.
+/// A premium fullscreen QR pairing view displaying Protocol V2 QR payload
+/// and real-time pairing state feedback, compliant with Apple HIG.
 @MainActor
 public struct QrPairingView: View {
     @StateObject private var viewModel = QrPairingViewModel()
@@ -22,6 +22,7 @@ public struct QrPairingView: View {
                 HStack {
                     Spacer()
                     Button(action: {
+                        viewModel.cancelPairing()
                         dismiss()
                     }) {
                         Image(systemName: "xmark.circle.fill")
@@ -38,30 +39,58 @@ public struct QrPairingView: View {
             }
             
             // Centered Card Content
-            VStack(spacing: 28) {
+            VStack(spacing: 24) {
                 // Header Group
                 VStack(spacing: 8) {
                     Image(systemName: "personalhotspot.and.arrow.to.ipad.or.iphone")
-                        .font(.system(size: 40))
+                        .font(.system(size: 38))
                         .foregroundStyle(.linearGradient(colors: [.blue, .purple], startPoint: .topLeading, endPoint: .bottomTrailing))
                     
-                    Text("Pair Companion Device")
+                    Text("Pair Android Companion")
                         .font(.system(size: 20, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
                     
-                    Text("Establish a secure trusted connection")
-                        .font(.Theme.bodyText)
+                    Text("Protocol V2 Mutual Authentication")
+                        .font(.Theme.captionText)
                         .foregroundStyle(.secondary)
                 }
                 
-                // QR Code Card
+                // QR Code Card or Success Badge
                 ZStack {
                     RoundedRectangle(cornerRadius: 24)
                         .fill(Color.white)
                         .frame(width: 280, height: 280)
                         .shadow(color: .black.opacity(0.3), radius: 15, x: 0, y: 10)
                     
-                    if viewModel.isLoading {
+                    if viewModel.isPairingSuccessful {
+                        VStack(spacing: 16) {
+                            Image(systemName: "checkmark.seal.fill")
+                                .font(.system(size: 64))
+                                .foregroundStyle(.green)
+                            
+                            Text("Pairing Succeeded!")
+                                .font(.headline)
+                                .foregroundStyle(.black)
+                            
+                            Text("Your Android device is now authenticated and trusted.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 20)
+                            
+                            Button(action: { dismiss() }) {
+                                Text("Done")
+                                    .fontWeight(.semibold)
+                                    .padding(.horizontal, 24)
+                                    .padding(.vertical, 8)
+                                    .background(Color.blue)
+                                    .foregroundStyle(.white)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.top, 8)
+                        }
+                    } else if viewModel.isLoading {
                         ProgressView()
                             .colorScheme(.light)
                             .scaleEffect(1.2)
@@ -90,7 +119,7 @@ public struct QrPairingView: View {
                             
                             Button(action: {
                                 Task {
-                                    await viewModel.loadPairingPayload()
+                                    await viewModel.startPairing()
                                 }
                             }) {
                                 Text("Retry")
@@ -103,31 +132,37 @@ public struct QrPairingView: View {
                             }
                             .buttonStyle(.plain)
                         }
-                    } else {
-                        ProgressView()
-                            .colorScheme(.light)
                     }
                 }
                 
-                // Instructive Guidelines conforming to Apple HIG
-                VStack(spacing: 8) {
-                    Text("Scan this QR code from the Continuity Android client to establish a secure link.")
-                        .font(.Theme.bodyText)
-                        .foregroundStyle(.white.opacity(0.85))
-                        .multilineTextAlignment(.center)
-                        .lineSpacing(4)
-                        .frame(maxWidth: 320)
+                // Status Indicator
+                VStack(spacing: 6) {
+                    HStack(spacing: 8) {
+                        if !viewModel.isPairingSuccessful {
+                            ProgressView()
+                                .scaleEffect(0.6)
+                                .colorScheme(.dark)
+                        }
+                        Text(viewModel.pairingState.description)
+                            .font(.Theme.bodyText)
+                            .foregroundStyle(.white.opacity(0.9))
+                    }
                     
-                    Text("Make sure both devices have Bluetooth enabled")
+                    Text("Scan this QR code with the ConnectFlow Android app to establish trust.")
                         .font(.Theme.captionText)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 340)
                 }
             }
-            .padding(40)
+            .padding(36)
         }
-        .frame(width: 500, height: 550)
+        .frame(width: 500, height: 560)
         .task {
-            await viewModel.loadPairingPayload()
+            await viewModel.startPairing()
+        }
+        .onDisappear {
+            viewModel.cancelPairing()
         }
     }
 }

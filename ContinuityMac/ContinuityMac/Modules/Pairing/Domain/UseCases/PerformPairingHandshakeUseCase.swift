@@ -1,135 +1,210 @@
 import Foundation
-import Darwin
 import CryptoKit
 
-public protocol PerformPairingHandshakeUseCaseProtocol {
-    /// Executes the cryptographic authentication handshake upon receiving Android's challenge.
-    /// - Parameters:
-    ///   - authPayload: Incoming auth packet string.
-    /// - Returns: The authentication response string to notify Android with, or nil if verification fails.
-    func execute(authPayloadString: String) async throws -> String?
+public protocol PerformPairingHandshakeUseCaseProtocol: Sendable {
+    func handleM1(
+        session: PairingSession,
+        m1: KeyExchangeInitMessage
+    ) throws -> ProtocolFrame
+    
+    func handleM3(
+        session: PairingSession,
+        m3: AndroidAuthMessage,
+        localIdentity: DeviceIdentity
+    ) throws -> ProtocolFrame
+    
+    func handleM5(
+        session: PairingSession,
+        m5: AndroidConfirmMessage
+    ) async throws -> (m6Frame: ProtocolFrame, trustedDevice: TrustedDevice)
 }
 
-@MainActor
-public final class PerformPairingHandshakeUseCase: PerformPairingHandshakeUseCaseProtocol {
+public final class PerformPairingHandshakeUseCase: PerformPairingHandshakeUseCaseProtocol, @unchecked Sendable {
     @Inject private var cryptoService: CryptoService
-    @Inject private var secureStorage: SecureStorage
     @Inject private var trustedDevicesRepository: TrustedDevicesRepository
+    @Inject private var networkProvider: NetworkInterfaceProvider
     
     public init() {}
     
-    public func execute(authPayloadString: String) async throws -> String? {
-        let parts = authPayloadString.split(separator: ":")
-        guard parts.count >= 6, parts[0] == "auth" else {
-            return nil
+    public func handleM1(
+        session: PairingSession,
+        m1: KeyExchangeInitMessage
+    ) throws -> ProtocolFrame {
+        guard m1.ephA.count == ProtocolConstants.x25519KeySize,
+              m1.nonceA.count == ProtocolConstants.nonceSize else {
+            throw ProtocolError.invalidPeerKey
         }
         
-        let peerChallengeStr = String(parts[1])
-        let peerSignatureStr = String(parts[2])
-        let peerPublicKeyStr = String(parts[3])
-        let peerSessionProofStr = String(parts[4])
-        let peerIpAddressStr = String(parts[5])
+        // 1. Generate fresh local ephemeral key pair and nonce
+        let (skM, pkM) = try cryptoService.generateEphemeralKeyPair()
+        let nonceM = cryptoService.generateNonce()
         
-        // 1. Verify Ed25519 signature
-        let challengeData: Data
-        if let decoded = Data(base64Encoded: peerChallengeStr) {
-            challengeData = decoded
-        } else {
-            challengeData = Data(peerChallengeStr.utf8)
+        // 2. Prevent reflection attack
+        guard m1.ephA != pkM && m1.nonceA != nonceM else {
+            throw ProtocolError.invalidPeerKey
         }
         
-        let isSigValid = cryptoService.verifyEd25519Signature(
-            on: challengeData,
-            signatureBase64: peerSignatureStr,
-            publicKeyEd25519Base64: peerPublicKeyStr
+        // 3. Compute key exchange transcript and hash
+        let keyExchange = TranscriptBuilder.computeKeyExchange(
+            ephA: m1.ephA,
+            nonceA: m1.nonceA,
+            ephM: pkM,
+            nonceM: nonceM
         )
+        let keyExchangeHash = TranscriptBuilder.computeKeyExchangeHash(keyExchange: keyExchange)
+        let hkdfInfo = TranscriptBuilder.computeHkdfInfo(keyExchangeHash: keyExchangeHash)
+        
+        // 4. Derive session MAC key K
+        let sessionKey = try cryptoService.agreeSessionKey(
+            privateKey: skM,
+            peerPublicKey: m1.ephA,
+            hkdfInfo: hkdfInfo
+        )
+        
+        // 5. Store in session
+        session.ephemeralPrivateKey = nil // Wipe private key immediately after agreement (§7.4)
+        session.ephemeralPublicKeyM = pkM
+        session.nonceM = nonceM
+        session.ephemeralPublicKeyA = m1.ephA
+        session.nonceA = m1.nonceA
+        session.keyExchangeData = keyExchange
+        session.sessionMacKey = sessionKey
+        session.transition(to: .waitM3)
+        
+        // 6. Encode M2 response frame
+        let m2 = KeyExchangeResponseMessage(ephM: pkM, nonceM: nonceM)
+        return ProtocolFrame(type: ProtocolConstants.MessageType.keyExchangeResponse.rawValue, payload: m2.encode())
+    }
+    
+    public func handleM3(
+        session: PairingSession,
+        m3: AndroidAuthMessage,
+        localIdentity: DeviceIdentity
+    ) throws -> ProtocolFrame {
+        guard session.state == .waitM3,
+              let keyExchange = session.keyExchangeData,
+              let sessionMacKey = session.sessionMacKey else {
+            throw ProtocolError.malformedFrame("Invalid session state for M3")
+        }
+        
+        // 1. Extract local device IDs and public keys
+        guard let localUUID = UUID(uuidString: localIdentity.deviceId),
+              let localAdvUUID = UUID(uuidString: localIdentity.advertisingIdentifier) else {
+            throw ProtocolError.internalError("Invalid local identity UUIDs")
+        }
+        let idM = withUnsafeBytes(of: localUUID.uuid) { Data($0) }
+        let pkM = try cryptoService.getOrCreateLongTermPublicKeyRaw()
+        
+        // 2. Build full transcript and hash
+        let transcript = TranscriptBuilder.computeTranscript(
+            keyExchange: keyExchange,
+            idA: m3.idA,
+            pkA: m3.pkA,
+            idM: idM,
+            pkM: pkM
+        )
+        let transcriptHash = TranscriptBuilder.computeTranscriptHash(transcript: transcript)
+        
+        // 3. Verify Android signature over androidAuthInput
+        let androidAuthInput = TranscriptBuilder.computeAuthInput(
+            purpose: "android-auth",
+            transcriptHash: transcriptHash,
+            metadata: m3.metadata()
+        )
+        let isSigValid = cryptoService.verify(signature: m3.sigA, for: androidAuthInput, publicKey: m3.pkA)
         guard isSigValid else {
-            return nil
+            session.transition(to: .failed("Android signature invalid"))
+            throw ProtocolError.invalidSignature
         }
         
-        // 2. Verify Session Proof HMAC
-        guard let sessionKey = cryptoService.activeSessionKey else {
-            return nil
+        // 4. Verify Android MAC in constant time
+        let expectedMacA = cryptoService.hmacSha256(key: sessionMacKey, data: androidAuthInput)
+        guard cryptoService.constantTimeEquals(expectedMacA, m3.macA) else {
+            session.transition(to: .failed("Android MAC invalid"))
+            throw ProtocolError.invalidMac
         }
         
-        let expectedProof = try cryptoService.calculateHmacProof(for: challengeData, using: sessionKey)
-        guard expectedProof == peerSessionProofStr else {
-            return nil
+        // 5. Store verified Android attributes in session
+        let peerUUID = m3.idA.withUnsafeBytes { rawBuffer -> UUID in
+            let tuple = rawBuffer.bindMemory(to: uuid_t.self)[0]
+            return UUID(uuid: tuple)
+        }
+        session.peerDeviceId = peerUUID
+        session.peerIdentityPublicKey = m3.pkA
+        session.peerDeviceName = String(data: m3.nameA, encoding: .utf8) ?? "Android Device"
+        if let ipData = m3.ipA {
+            if ipData.count == 4 {
+                session.peerIpAddress = "\(ipData[0]).\(ipData[1]).\(ipData[2]).\(ipData[3])"
+            } else {
+                session.peerIpAddress = ipData.map { String(format: "%02x", $0) }.joined()
+            }
+        }
+        session.transcriptHash = transcriptHash
+        session.transition(to: .waitM5)
+        
+        // 6. Generate M4 (MacAuth)
+        let ipM = networkProvider.getLocalIPv4AddressBytes()
+        let macMetadata = (ipM != nil ? Tlv.encode(tag: ProtocolConstants.TlvTag.ipM.rawValue, value: ipM!) : Data())
+        let macAuthInput = TranscriptBuilder.computeAuthInput(
+            purpose: "mac-auth",
+            transcriptHash: transcriptHash,
+            metadata: macMetadata
+        )
+        let sigM = try cryptoService.sign(data: macAuthInput)
+        let macM = cryptoService.hmacSha256(key: sessionMacKey, data: macAuthInput)
+        
+        let m4 = MacAuthMessage(idM: idM, ipM: ipM, sigM: sigM, macM: macM)
+        return ProtocolFrame(type: ProtocolConstants.MessageType.macAuth.rawValue, payload: m4.encode())
+    }
+    
+    public func handleM5(
+        session: PairingSession,
+        m5: AndroidConfirmMessage
+    ) async throws -> (m6Frame: ProtocolFrame, trustedDevice: TrustedDevice) {
+        guard session.state == .waitM5,
+              let transcriptHash = session.transcriptHash,
+              let sessionMacKey = session.sessionMacKey,
+              let peerId = session.peerDeviceId,
+              let peerPk = session.peerIdentityPublicKey else {
+            throw ProtocolError.malformedFrame("Invalid session state for M5")
         }
         
-        // 3. Extract identity metadata or construct deterministic placeholders
-        let rawDeviceId = parts.count >= 7 ? String(parts[6]) : ""
-        let rawName = parts.count >= 8 ? String(parts[7]) : ""
-        let rawAdvertisingIdentifier = parts.count >= 9 ? String(parts[8]) : ""
+        // 1. Verify macC over android-confirm
+        let confirmInput = TranscriptBuilder.computeAuthInput(
+            purpose: "android-confirm",
+            transcriptHash: transcriptHash,
+            metadata: Data()
+        )
+        let expectedMacC = cryptoService.hmacSha256(key: sessionMacKey, data: confirmInput)
+        guard cryptoService.constantTimeEquals(expectedMacC, m5.macC) else {
+            session.transition(to: .failed("Android confirm MAC invalid"))
+            throw ProtocolError.invalidMac
+        }
         
-        let deviceId = !rawDeviceId.isEmpty ? rawDeviceId : generateDeterministicUUID(from: peerPublicKeyStr + "-deviceId")
-        let name = !rawName.isEmpty ? rawName : "Android-\(String(peerPublicKeyStr.suffix(6)))"
-        let advertisingIdentifier = !rawAdvertisingIdentifier.isEmpty ? rawAdvertisingIdentifier : generateDeterministicUUID(from: peerPublicKeyStr + "-advId")
-        
-        // 4. Create trusted device record and register
+        // 2. Construct and store trusted device record ONLY AFTER M5 verifies (§11 & §13)
         let trustedDevice = TrustedDevice(
-            deviceId: deviceId,
-            name: name,
-            publicKeyEd25519: peerPublicKeyStr,
-            advertisingIdentifier: advertisingIdentifier,
-            ipAddress: peerIpAddressStr,
+            deviceId: peerId.uuidString.lowercased(),
+            name: session.peerDeviceName ?? "Android Device",
+            publicKeyEd25519: peerPk.base64EncodedString(),
+            ipAddress: session.peerIpAddress,
             pairingDate: Date()
         )
         try await trustedDevicesRepository.saveDevice(trustedDevice)
         
-        // 5. Generate macOS Challenge, sign it, and generate session proof
-        let macChallenge = cryptoService.generateRandomChallenge()
-        let macSignature = try cryptoService.signChallenge(macChallenge)
-        let macSessionProof = try cryptoService.calculateHmacProof(for: macChallenge, using: sessionKey)
+        // 3. Generate M6 (MacComplete)
+        let completeInput = TranscriptBuilder.computeAuthInput(
+            purpose: "mac-complete",
+            transcriptHash: transcriptHash,
+            metadata: Data()
+        )
+        let macD = cryptoService.hmacSha256(key: sessionMacKey, data: completeInput)
+        let m6 = MacCompleteMessage(macD: macD)
+        let m6Frame = ProtocolFrame(type: ProtocolConstants.MessageType.macComplete.rawValue, payload: m6.encode())
         
-        let macChallengeBase64 = macChallenge.base64EncodedString()
-        let macIpAddress = getLocalIPAddress()
+        // 4. Transition to done and wipe sensitive keys
+        session.transition(to: .done)
+        session.wipe()
         
-        // Response format: auth_resp:<macChallenge>:<macSignature>:<macSessionProof>:<macIpAddress>
-        return "auth_resp:\(macChallengeBase64):\(macSignature):\(macSessionProof):\(macIpAddress)"
-    }
-    
-    private func getLocalIPAddress() -> String {
-        var address = "127.0.0.1"
-        var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0 else { return address }
-        defer { freeifaddrs(ifaddr) }
-        
-        var ptr = ifaddr
-        while ptr != nil {
-            defer { ptr = ptr?.pointee.ifa_next }
-            guard let interface = ptr?.pointee else { continue }
-            let addrFamily = interface.ifa_addr.pointee.sa_family
-            
-            if addrFamily == UInt8(AF_INET) {
-                let name = String(cString: interface.ifa_name)
-                if name == "en0" || name == "en1" {
-                    var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                    let len = socklen_t(interface.ifa_addr.pointee.sa_len)
-                    if getnameinfo(interface.ifa_addr, len, &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST) == 0 {
-                        address = String(cString: hostname)
-                        break
-                    }
-                }
-            }
-        }
-        return address
-    }
-    
-    private func generateDeterministicUUID(from input: String) -> String {
-        let inputData = Data(input.utf8)
-        let hash = CryptoKit.SHA256.hash(data: inputData)
-        var bytes = Array(hash.prefix(16))
-        
-        // Version 5 UUID formatting: set version bits to 5, variant bits to 0x80
-        bytes[6] = (bytes[6] & 0x0F) | 0x50
-        bytes[8] = (bytes[8] & 0x3F) | 0x80
-        
-        return UUID(uuid: (
-            bytes[0], bytes[1], bytes[2], bytes[3],
-            bytes[4], bytes[5], bytes[6], bytes[7],
-            bytes[8], bytes[9], bytes[10], bytes[11],
-            bytes[12], bytes[13], bytes[14], bytes[15]
-        )).uuidString
+        return (m6Frame, trustedDevice)
     }
 }

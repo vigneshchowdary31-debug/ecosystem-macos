@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CoreBluetooth
 
 /// Domain representation of the OS Bluetooth hardware state.
 public enum BluetoothState: String, Sendable {
@@ -11,35 +12,36 @@ public enum BluetoothState: String, Sendable {
     case poweredOn = "Powered On"
 }
 
+public struct ClientFrameEvent: Equatable {
+    public let centralId: UUID
+    public let frame: ProtocolFrame
+    
+    public init(centralId: UUID, frame: ProtocolFrame) {
+        self.centralId = centralId
+        self.frame = frame
+    }
+}
+
+public enum CentralEvent: Equatable {
+    case subscribed(UUID)
+    case unsubscribed(UUID)
+}
+
 /// Protocol managing CoreBluetooth peripheral advertiser & GATT Server lifecycle, isolated to @MainActor.
 @MainActor
-public protocol BleAdvertiser {
-    /// Publisher tracking the active state of the Bluetooth hardware.
+public protocol BleAdvertiser: AnyObject {
     var bluetoothStatePublisher: AnyPublisher<BluetoothState, Never> { get }
-    
-    /// Publisher emitting whether the peripheral is currently broadcasting.
     var isAdvertisingPublisher: AnyPublisher<Bool, Never> { get }
-    
-    /// Publisher emitting the count of actively subscribed GATT clients.
     var subscribedCentralsCountPublisher: AnyPublisher<Int, Never> { get }
-    
-    /// Publisher emitting fully assembled write payloads from GATT clients.
-    var receivedWriteMessagePublisher: AnyPublisher<String, Never> { get }
-    
-    /// Publisher emitting error notifications.
+    var clientFramePublisher: AnyPublisher<ClientFrameEvent, Never> { get }
+    var centralEventPublisher: AnyPublisher<CentralEvent, Never> { get }
     var errorPublisher: AnyPublisher<Error, Never> { get }
     
-    /// Configures the local GATT database services and starts broadcasting identity.
-    /// - Parameters:
-    ///   - serviceUUIDString: Service UUID (e.g., "4F101A2B-3C4D-5E6F-7A8B-9C0D1E2F3A4B")
-    ///   - advertisingIdentifier: Stable advertising identifier UUID.
-    ///   - deviceName: Friendly device name.
+    // Legacy string publisher for UI log display
+    var receivedWriteMessagePublisher: AnyPublisher<String, Never> { get }
+    
     func startAdvertising(serviceUUIDString: String, advertisingIdentifier: String, deviceName: String)
-    
-    /// Stops advertising and removes GATT services.
     func stopAdvertising()
-    
-    /// Sends a notification payload to all subscribed GATT clients.
-    /// - Parameter message: The string payload to notify.
+    func sendFrame(_ frame: ProtocolFrame, to centralId: UUID)
     func sendNotification(message: String)
 }

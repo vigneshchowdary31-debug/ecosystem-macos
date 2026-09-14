@@ -2,115 +2,125 @@ import Foundation
 import CryptoKit
 
 /// Production implementation of CryptoService using CryptoKit and SecureStorage Keychain access.
-@MainActor
-public final class CryptoServiceImpl: CryptoService {
+public final class CryptoServiceImpl: CryptoService, @unchecked Sendable {
     @Inject private var secureStorage: SecureStorage
     
     private let longTermPrivateKeyTag = "com.ecosystem.ContinuityMac.identityPrivateKey"
-    private var activeEphemeralPrivateKey: Curve25519.KeyAgreement.PrivateKey?
-    public var activeSessionKey: SessionKeys?
+    private let lock = NSLock()
     
     public init() {}
     
-    public func getOrCreateLongTermPublicKey() throws -> String {
+    public func getOrCreateLongTermPrivateKey() throws -> Curve25519.Signing.PrivateKey {
+        lock.lock()
+        defer { lock.unlock() }
+        
         if let rawData = try secureStorage.getData(forKey: longTermPrivateKeyTag) {
-            let privateKey = try Curve25519.Signing.PrivateKey(rawRepresentation: rawData)
-            return privateKey.publicKey.rawRepresentation.base64EncodedString()
+            return try Curve25519.Signing.PrivateKey(rawRepresentation: rawData)
         }
         
-        // Key does not exist, generate and persist one
-        let privateKey = Curve25519.Signing.PrivateKey()
-        try secureStorage.saveData(privateKey.rawRepresentation, forKey: longTermPrivateKeyTag)
+        let newKey = Curve25519.Signing.PrivateKey()
+        try secureStorage.saveData(newKey.rawRepresentation, forKey: longTermPrivateKeyTag)
+        return newKey
+    }
+    
+    public func getOrCreateLongTermPublicKey() throws -> String {
+        let privateKey = try getOrCreateLongTermPrivateKey()
         return privateKey.publicKey.rawRepresentation.base64EncodedString()
     }
     
-    public func signChallenge(_ challenge: Data) throws -> String {
-        guard let rawData = try secureStorage.getData(forKey: longTermPrivateKeyTag) else {
-            throw CryptoError.missingIdentityKey
-        }
-        let privateKey = try Curve25519.Signing.PrivateKey(rawRepresentation: rawData)
-        let signature = try privateKey.signature(for: challenge)
-        return signature.base64EncodedString()
+    public func getOrCreateLongTermPublicKeyRaw() throws -> Data {
+        let privateKey = try getOrCreateLongTermPrivateKey()
+        return privateKey.publicKey.rawRepresentation
     }
     
-    public func verifyEd25519Signature(on challenge: Data, signatureBase64: String, publicKeyEd25519Base64: String) -> Bool {
-        guard let publicKeyData = Data(base64Encoded: publicKeyEd25519Base64),
-              let signatureData = Data(base64Encoded: signatureBase64) else {
-            return false
+    public func generateEphemeralKeyPair() throws -> (privateKey: Curve25519.KeyAgreement.PrivateKey, publicKey: Data) {
+        let privateKey = Curve25519.KeyAgreement.PrivateKey()
+        return (privateKey, privateKey.publicKey.rawRepresentation)
+    }
+    
+    public func generateNonce() -> Data {
+        var bytes = [UInt8](repeating: 0, count: ProtocolConstants.nonceSize)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if status != errSecSuccess {
+            return Data((0..<ProtocolConstants.nonceSize).map { _ in UInt8.random(in: 0...255) })
+        }
+        return Data(bytes)
+    }
+    
+    public func agreeSessionKey(
+        privateKey: Curve25519.KeyAgreement.PrivateKey,
+        peerPublicKey: Data,
+        hkdfInfo: Data
+    ) throws -> SymmetricKey {
+        guard peerPublicKey.count == ProtocolConstants.x25519KeySize else {
+            throw ProtocolError.invalidPeerKey
         }
         
+        let peerKey = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerPublicKey)
+        let sharedSecret = try privateKey.sharedSecretFromKeyAgreement(with: peerKey)
+        
+        // Reject if all zeros
+        let isAllZeros = sharedSecret.withUnsafeBytes { rawBuffer -> Bool in
+            for byte in rawBuffer {
+                if byte != 0 { return false }
+            }
+            return true
+        }
+        if isAllZeros {
+            throw ProtocolError.invalidPeerKey
+        }
+        
+        return sharedSecret.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: Data(),
+            sharedInfo: hkdfInfo,
+            outputByteCount: ProtocolConstants.sessionKeySize
+        )
+    }
+    
+    public func sign(data: Data) throws -> Data {
+        let privateKey = try getOrCreateLongTermPrivateKey()
+        return try privateKey.signature(for: data)
+    }
+    
+    public func verify(signature: Data, for data: Data, publicKey: Data) -> Bool {
+        guard publicKey.count == ProtocolConstants.ed25519PublicKeySize,
+              signature.count == ProtocolConstants.ed25519SignatureSize else {
+            return false
+        }
         do {
-            let publicKey = try Curve25519.Signing.PublicKey(rawRepresentation: publicKeyData)
-            return publicKey.isValidSignature(signatureData, for: challenge)
+            let key = try Curve25519.Signing.PublicKey(rawRepresentation: publicKey)
+            return key.isValidSignature(signature, for: data)
         } catch {
             return false
         }
     }
     
-    public func generateEphemeralKeyPair() throws -> String {
-        let privateKey = Curve25519.KeyAgreement.PrivateKey()
-        self.activeEphemeralPrivateKey = privateKey
-        return privateKey.publicKey.rawRepresentation.base64EncodedString()
+    public func hmacSha256(key: SymmetricKey, data: Data) -> Data {
+        let code = HMAC<SHA256>.authenticationCode(for: data, using: key)
+        return Data(code)
     }
     
-    public func agreeSessionKey(peerEphemeralPublicKeyBase64: String) throws -> SessionKeys {
-        guard let peerKeyData = Data(base64Encoded: peerEphemeralPublicKeyBase64) else {
-            throw CryptoError.invalidPublicKey
+    public func constantTimeEquals(_ a: Data, _ b: Data) -> Bool {
+        guard a.count == b.count else { return false }
+        var result: UInt8 = 0
+        for (x, y) in zip(a, b) {
+            result |= x ^ y
         }
-        
-        guard let localPrivateKey = self.activeEphemeralPrivateKey else {
-            throw CryptoError.missingEphemeralKey
-        }
-        
-        let peerPublicKey = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerKeyData)
-        let sharedSecret = try localPrivateKey.sharedSecretFromKeyAgreement(with: peerPublicKey)
-        
-        // Derive session key using HKDF SHA256 as defined in specs
-        let sessionKey = sharedSecret.hkdfDerivedSymmetricKey(
-            using: SHA256.self,
-            salt: Data(),
-            sharedInfo: Data(),
-            outputByteCount: 32
-        )
-        
-        // Clear activeEphemeralPrivateKey to prevent memory leaks of ephemeral key material
-        self.activeEphemeralPrivateKey = nil
-        
-        let symmetricKeyData = sessionKey.withUnsafeBytes { Data($0) }
-        return SessionKeys(sessionKeyData: symmetricKeyData)
+        return result == 0
     }
     
-    public func calculateHmacProof(for challenge: Data, using sessionKey: SessionKeys) throws -> String {
-        let key = SymmetricKey(data: sessionKey.sessionKeyData)
-        let hmac = HMAC<SHA256>.authenticationCode(for: challenge, using: key)
-        return Data(hmac).base64EncodedString()
+    // Legacy support methods
+    public func signChallenge(_ challenge: Data) throws -> String {
+        let sigData = try sign(data: challenge)
+        return sigData.base64EncodedString()
     }
     
-    public func generateRandomChallenge() -> Data {
-        var bytes = [UInt8](repeating: 0, count: 16)
-        let result = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        guard result == errSecSuccess else {
-            // Fallback in case SecRandom fails
-            return Data((0..<16).map { _ in UInt8.random(in: 0...255) })
+    public func verifyEd25519Signature(on challenge: Data, signatureBase64: String, publicKeyEd25519Base64: String) -> Bool {
+        guard let sig = Data(base64Encoded: signatureBase64),
+              let pk = Data(base64Encoded: publicKeyEd25519Base64) else {
+            return false
         }
-        return Data(bytes)
-    }
-}
-
-// MARK: - Crypto Errors
-public enum CryptoError: Error, LocalizedError {
-    case missingIdentityKey
-    case invalidPublicKey
-    case missingEphemeralKey
-    
-    public var errorDescription: String? {
-        switch self {
-        case .missingIdentityKey:
-            return "Long-term identity key is missing in Keychain."
-        case .invalidPublicKey:
-            return "Peer public key data is invalid."
-        case .missingEphemeralKey:
-            return "Active ephemeral private key was not generated."
-        }
+        return verify(signature: sig, for: challenge, publicKey: pk)
     }
 }

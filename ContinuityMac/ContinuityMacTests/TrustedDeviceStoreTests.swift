@@ -31,7 +31,6 @@ struct TrustedDeviceStoreTests {
             deviceId: "device-123",
             name: "Android-Test-Device",
             publicKeyEd25519: "Ed25519PublicKeyString",
-            advertisingIdentifier: "AdvertisingIdentifierUUID",
             ipAddress: "192.168.1.10",
             pairingDate: Date()
         )
@@ -43,7 +42,6 @@ struct TrustedDeviceStoreTests {
         #expect(retrieved?.deviceId == device.deviceId)
         #expect(retrieved?.name == device.name)
         #expect(retrieved?.publicKeyEd25519 == device.publicKeyEd25519)
-        #expect(retrieved?.advertisingIdentifier == device.advertisingIdentifier)
         #expect(retrieved?.ipAddress == device.ipAddress)
         #expect(retrieved?.pairingDate != nil)
     }
@@ -56,7 +54,6 @@ struct TrustedDeviceStoreTests {
             deviceId: "device-123",
             name: "Android-Initial",
             publicKeyEd25519: "KeyA",
-            advertisingIdentifier: "AdIdA",
             ipAddress: "192.168.1.10",
             pairingDate: Date()
         )
@@ -66,7 +63,6 @@ struct TrustedDeviceStoreTests {
             deviceId: "device-123",
             name: "Android-Updated",
             publicKeyEd25519: "KeyA",
-            advertisingIdentifier: "AdIdA",
             ipAddress: "192.168.1.99",
             pairingDate: initialDevice.pairingDate
         )
@@ -84,8 +80,8 @@ struct TrustedDeviceStoreTests {
     func testGetAllDevices() throws {
         defer { cleanup() }
         
-        let d1 = TrustedDevice(deviceId: "id-1", name: "D1", publicKeyEd25519: "K1", advertisingIdentifier: "A1", ipAddress: "IP1", pairingDate: Date())
-        let d2 = TrustedDevice(deviceId: "id-2", name: "D2", publicKeyEd25519: "K2", advertisingIdentifier: "A2", ipAddress: "IP2", pairingDate: Date())
+        let d1 = TrustedDevice(deviceId: "id-1", name: "D1", publicKeyEd25519: "K1", ipAddress: "IP1", pairingDate: Date())
+        let d2 = TrustedDevice(deviceId: "id-2", name: "D2", publicKeyEd25519: "K2", ipAddress: "IP2", pairingDate: Date())
         
         try store.saveDevice(d1)
         try store.saveDevice(d2)
@@ -100,7 +96,7 @@ struct TrustedDeviceStoreTests {
     func testDeleteDevice() throws {
         defer { cleanup() }
         
-        let device = TrustedDevice(deviceId: "device-ToDelete", name: "D", publicKeyEd25519: "K", advertisingIdentifier: "A", ipAddress: "IP", pairingDate: Date())
+        let device = TrustedDevice(deviceId: "device-ToDelete", name: "D", publicKeyEd25519: "K", ipAddress: "IP", pairingDate: Date())
         try store.saveDevice(device)
         
         try store.deleteDevice(id: "device-ToDelete")
@@ -116,7 +112,7 @@ struct TrustedDeviceStoreTests {
     func testDiskPersistence() throws {
         defer { cleanup() }
         
-        let device = TrustedDevice(deviceId: "id-persist", name: "Android-Persist", publicKeyEd25519: "Key", advertisingIdentifier: "Ad", ipAddress: "10.0.0.5", pairingDate: Date())
+        let device = TrustedDevice(deviceId: "id-persist", name: "Android-Persist", publicKeyEd25519: "Key", ipAddress: "10.0.0.5", pairingDate: Date())
         try store.saveDevice(device)
         
         // Re-initialize a second store instance pointing to the same file path

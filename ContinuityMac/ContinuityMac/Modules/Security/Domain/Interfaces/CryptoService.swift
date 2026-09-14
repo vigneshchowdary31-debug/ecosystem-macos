@@ -1,43 +1,40 @@
 import Foundation
+import CryptoKit
 
-/// Cryptographic operations interface using CryptoKit, isolated to @MainActor.
-@MainActor
-public protocol CryptoService {
-    /// Cached agreed session key for the active pairing session.
-    var activeSessionKey: SessionKeys? { get set }
-    
+/// Cryptographic operations interface using CryptoKit conforming to Protocol V2.
+public protocol CryptoService: Sendable {
     /// Retrieves or generates the long-term Ed25519 identity public key as a Base64-encoded string.
     func getOrCreateLongTermPublicKey() throws -> String
     
-    /// Signs a challenge data using the long-term Ed25519 private key.
-    /// - Parameter challenge: Challenge bytes (usually 16 bytes).
-    /// - Returns: Base64-encoded signature.
-    func signChallenge(_ challenge: Data) throws -> String
-    
-    /// Verifies peer's Ed25519 signature on a challenge using their Ed25519 public key.
-    /// - Parameters:
-    ///   - challenge: Original challenge.
-    ///   - signatureBase64: Base64 signature to verify.
-    ///   - publicKeyEd25519Base64: Peer's Ed25519 public key Base64 encoded string.
-    /// - Returns: True if valid.
-    func verifyEd25519Signature(on challenge: Data, signatureBase64: String, publicKeyEd25519Base64: String) -> Bool
+    /// Retrieves or generates the raw 32-byte Ed25519 identity public key.
+    func getOrCreateLongTermPublicKeyRaw() throws -> Data
     
     /// Generates a transient X25519 key pair for ECDH key agreement.
-    /// - Returns: Ephemeral public key as a Base64-encoded string.
-    func generateEphemeralKeyPair() throws -> String
+    func generateEphemeralKeyPair() throws -> (privateKey: Curve25519.KeyAgreement.PrivateKey, publicKey: Data)
     
-    /// Performs Curve25519 agreement and HKDF session key derivation using the generated ephemeral private key.
-    /// - Parameter peerEphemeralPublicKeyBase64: Peer's ephemeral X25519 public key Base64 encoded string.
-    /// - Returns: Derived session key structure.
-    func agreeSessionKey(peerEphemeralPublicKeyBase64: String) throws -> SessionKeys
+    /// Generates 32 cryptographically secure random bytes for handshake nonce.
+    func generateNonce() -> Data
     
-    /// Computes an HMAC-SHA256 over challenge bytes using the derived session key.
-    /// - Parameters:
-    ///   - challenge: Challenge bytes.
-    ///   - sessionKey: The agreed session key.
-    /// - Returns: Base64 session proof.
-    func calculateHmacProof(for challenge: Data, using sessionKey: SessionKeys) throws -> String
+    /// Performs X25519 agreement and HKDF-SHA256 derivation with specified info.
+    func agreeSessionKey(
+        privateKey: Curve25519.KeyAgreement.PrivateKey,
+        peerPublicKey: Data,
+        hkdfInfo: Data
+    ) throws -> SymmetricKey
     
-    /// Generates 16 random bytes for authentication challenge.
-    func generateRandomChallenge() -> Data
+    /// Signs arbitrary data using the long-term Ed25519 private key, returning 64-byte raw signature.
+    func sign(data: Data) throws -> Data
+    
+    /// Verifies Ed25519 signature on data using raw 32-byte public key.
+    func verify(signature: Data, for data: Data, publicKey: Data) -> Bool
+    
+    /// Computes HMAC-SHA256 authentication code over data using symmetric key.
+    func hmacSha256(key: SymmetricKey, data: Data) -> Data
+    
+    /// Constant-time byte comparison to prevent timing side-channels.
+    func constantTimeEquals(_ a: Data, _ b: Data) -> Bool
+    
+    // Legacy support methods for test migration
+    func signChallenge(_ challenge: Data) throws -> String
+    func verifyEd25519Signature(on challenge: Data, signatureBase64: String, publicKeyEd25519Base64: String) -> Bool
 }

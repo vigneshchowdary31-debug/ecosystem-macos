@@ -4,27 +4,37 @@ import CryptoKit
 @testable import ContinuityMac
 
 // MARK: - Mock Secure Storage
-@MainActor
-private final class MockSecureStorage: SecureStorage {
+private final class MockSecureStorage: SecureStorage, @unchecked Sendable {
     private var storage = [String: Any]()
+    private let lock = NSLock()
     
     func saveString(_ value: String, forKey key: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
         storage[key] = value
     }
     
     func getString(forKey key: String) throws -> String? {
+        lock.lock()
+        defer { lock.unlock() }
         return storage[key] as? String
     }
     
     func saveData(_ data: Data, forKey key: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
         storage[key] = data
     }
     
     func getData(forKey key: String) throws -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
         return storage[key] as? Data
     }
     
     func delete(forKey key: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
         storage.removeValue(forKey: key)
     }
 }
@@ -55,41 +65,34 @@ struct CryptoServiceTests {
         let pubKeyBase64 = try service.getOrCreateLongTermPublicKey()
         #expect(!pubKeyBase64.isEmpty)
         
+        let rawKey = try service.getOrCreateLongTermPublicKeyRaw()
+        #expect(rawKey.count == 32)
+        
         // Verify key was saved to storage
         let savedKeyData = try mockStorage.getData(forKey: "com.ecosystem.ContinuityMac.identityPrivateKey")
         #expect(savedKeyData != nil)
         
-        // Subsequent calls should return the same public key
+        // Subsequent calls should return identical public key
         let secondPubKeyBase64 = try service.getOrCreateLongTermPublicKey()
         #expect(pubKeyBase64 == secondPubKeyBase64)
     }
     
-    @Test("Signs and verifies challenge data")
-    func testSignAndVerifyChallenge() async throws {
+    @Test("Signs and verifies signature data using Ed25519")
+    func testSignAndVerify() async throws {
         let service = DependencyContainer.shared.resolve(CryptoService.self)
         
-        let pubKey = try service.getOrCreateLongTermPublicKey()
-        let challenge = "SecureRandomChallengeBytes".data(using: .utf8)!
+        let rawKey = try service.getOrCreateLongTermPublicKeyRaw()
+        let testData = "ProtocolV2TranscriptDataToSign".data(using: .utf8)!
         
-        let signature = try service.signChallenge(challenge)
-        #expect(!signature.isEmpty)
+        let signature = try service.sign(data: testData)
+        #expect(signature.count == 64)
         
-        // Verify locally using the service method
-        let isValid = service.verifyEd25519Signature(
-            on: challenge,
-            signatureBase64: signature,
-            publicKeyEd25519Base64: pubKey
-        )
+        let isValid = service.verify(signature: signature, for: testData, publicKey: rawKey)
         #expect(isValid)
         
-        // Verify using invalid key fails
-        let anotherKeyPair = Curve25519.Signing.PrivateKey()
-        let invalidKey = anotherKeyPair.publicKey.rawRepresentation.base64EncodedString()
-        let isInvalidValid = service.verifyEd25519Signature(
-            on: challenge,
-            signatureBase64: signature,
-            publicKeyEd25519Base64: invalidKey
-        )
+        // Verify using wrong key fails
+        let invalidKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+        let isInvalidValid = service.verify(signature: signature, for: testData, publicKey: invalidKey)
         #expect(!isInvalidValid)
     }
     
@@ -97,62 +100,68 @@ struct CryptoServiceTests {
     func testEphemeralKeyAgreementAndHkdf() async throws {
         let service = DependencyContainer.shared.resolve(CryptoService.self)
         
-        // 1. Generate local ephemeral public key
-        let localPubKeyBase64 = try service.generateEphemeralKeyPair()
-        #expect(!localPubKeyBase64.isEmpty)
+        // 1. Generate local ephemeral keypair
+        let localKeyPair = try service.generateEphemeralKeyPair()
+        #expect(localKeyPair.publicKey.count == 32)
         
-        // 2. Generate a mock peer ephemeral key pair
+        // 2. Generate peer (Android) ephemeral keypair
         let peerPrivateKey = Curve25519.KeyAgreement.PrivateKey()
-        let peerPubKeyBase64 = peerPrivateKey.publicKey.rawRepresentation.base64EncodedString()
+        let peerPublicKeyData = peerPrivateKey.publicKey.rawRepresentation
         
-        // 3. Perform agreement on local service
-        let localSessionKeys = try service.agreeSessionKey(peerEphemeralPublicKeyBase64: peerPubKeyBase64)
-        #expect(localSessionKeys.sessionKeyData.count == 32)
+        let hkdfInfo = "connectflow-v2-pairing-session-key".data(using: .utf8)!
         
-        // 4. Perform agreement on peer side (manual verification)
-        let localPubKeyData = Data(base64Encoded: localPubKeyBase64)!
-        let localPubKey = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: localPubKeyData)
-        let peerSharedSecret = try peerPrivateKey.sharedSecretFromKeyAgreement(with: localPubKey)
+        // 3. Local agreement
+        let localSessionKey = try service.agreeSessionKey(
+            privateKey: localKeyPair.privateKey,
+            peerPublicKey: peerPublicKeyData,
+            hkdfInfo: hkdfInfo
+        )
+        let localSessionKeyBytes = localSessionKey.withUnsafeBytes { Data($0) }
+        #expect(localSessionKeyBytes.count == 32)
+        
+        // 4. Peer agreement
+        let peerSharedSecret = try peerPrivateKey.sharedSecretFromKeyAgreement(
+            with: Curve25519.KeyAgreement.PublicKey(rawRepresentation: localKeyPair.publicKey)
+        )
         let peerSessionKey = peerSharedSecret.hkdfDerivedSymmetricKey(
             using: SHA256.self,
             salt: Data(),
-            sharedInfo: Data(),
+            sharedInfo: hkdfInfo,
             outputByteCount: 32
         )
-        let peerSessionKeyData = peerSessionKey.withUnsafeBytes { Data($0) }
+        let peerSessionKeyBytes = peerSessionKey.withUnsafeBytes { Data($0) }
         
-        // Both session keys must be identical
-        #expect(localSessionKeys.sessionKeyData == peerSessionKeyData)
+        #expect(localSessionKeyBytes == peerSessionKeyBytes)
     }
     
-    @Test("HMAC-SHA256 proof calculation")
-    func testHmacProofCalculation() async throws {
+    @Test("HMAC-SHA256 calculation and constant time comparison")
+    func testHmacCalculationAndConstantTimeEquals() async throws {
         let service = DependencyContainer.shared.resolve(CryptoService.self)
         
-        let sessionKeyData = Data(repeating: 0x42, count: 32)
-        let sessionKeys = SessionKeys(sessionKeyData: sessionKeyData)
-        let challenge = Data(repeating: 0x99, count: 16)
+        let keyData = Data(repeating: 0x42, count: 32)
+        let key = SymmetricKey(data: keyData)
+        let inputData = "AuthInputData".data(using: .utf8)!
         
-        let proof = try service.calculateHmacProof(for: challenge, using: sessionKeys)
-        #expect(!proof.isEmpty)
+        let hmac = service.hmacSha256(key: key, data: inputData)
+        #expect(hmac.count == 32)
         
-        // Manual verification of HMAC
-        let key = SymmetricKey(data: sessionKeyData)
-        let expectedHmac = HMAC<SHA256>.authenticationCode(for: challenge, using: key)
-        let expectedProof = Data(expectedHmac).base64EncodedString()
+        // Verify with CryptoKit directly
+        let expectedCode = HMAC<SHA256>.authenticationCode(for: inputData, using: key)
+        #expect(hmac == Data(expectedCode))
         
-        #expect(proof == expectedProof)
+        #expect(service.constantTimeEquals(hmac, Data(expectedCode)))
+        #expect(!service.constantTimeEquals(hmac, Data(repeating: 0x00, count: 32)))
     }
     
-    @Test("Generates 16-byte random challenge")
-    func testRandomChallenge() async throws {
+    @Test("Generates 32-byte random nonce")
+    func testGenerateNonce() async throws {
         let service = DependencyContainer.shared.resolve(CryptoService.self)
         
-        let first = service.generateRandomChallenge()
-        let second = service.generateRandomChallenge()
+        let first = service.generateNonce()
+        let second = service.generateNonce()
         
-        #expect(first.count == 16)
-        #expect(second.count == 16)
-        #expect(first != second) // extremely high probability of being different
+        #expect(first.count == 32)
+        #expect(second.count == 32)
+        #expect(first != second)
     }
 }

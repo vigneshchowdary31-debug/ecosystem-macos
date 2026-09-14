@@ -1,34 +1,25 @@
 import Foundation
 
 /// Application Dependency Injection Setup.
-/// Registers all domain, data, and service dependencies during startup.
+/// Registers all domain, data, and service dependencies during startup conforming to Protocol V2.
 public struct AppDIContainer {
     
     /// Registers all modules' dependencies in the shared container.
     public static func registerDependencies() {
         let container = DependencyContainer.shared
         
-        // MARK: - Core / Storage Services
+        // MARK: - Core / Storage / System Services
         container.register(SecureStorage.self) {
             KeychainSecureStorage()
         }
         
-        container.register(CoreDataStack.self) {
-            CoreDataStack.shared
+        container.register(NetworkInterfaceProvider.self) {
+            DefaultNetworkInterfaceProvider()
         }
         
         // MARK: - Security Module
         container.register(CryptoService.self) {
             CryptoServiceImpl()
-        }
-        container.register(GenerateKeyPairUseCaseProtocol.self) {
-            GenerateKeyPairUseCase()
-        }
-        container.register(AgreeKeysUseCaseProtocol.self) {
-            AgreeKeysUseCase()
-        }
-        container.register(VerifyProofUseCaseProtocol.self) {
-            VerifyProofUseCase()
         }
         
         // MARK: - Identity Module
@@ -43,9 +34,6 @@ public struct AppDIContainer {
         container.register(BleAdvertiser.self) {
             BleAdvertiserImpl()
         }
-        container.register(StartBleAdvertisingUseCaseProtocol.self) {
-            StartBleAdvertisingUseCase()
-        }
         
         // MARK: - Trusted Devices Module
         container.register(TrustedDeviceStore.self) {
@@ -56,9 +44,6 @@ public struct AppDIContainer {
         }
         container.register(FetchTrustedDevicesUseCaseProtocol.self) {
             FetchTrustedDevicesUseCase()
-        }
-        container.register(RegisterTrustedDeviceUseCaseProtocol.self) {
-            RegisterTrustedDeviceUseCase()
         }
         
         // MARK: - Pairing Module

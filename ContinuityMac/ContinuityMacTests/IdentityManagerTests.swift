@@ -3,27 +3,37 @@ import Foundation
 @testable import ContinuityMac
 
 // MARK: - Mock Secure Storage
-@MainActor
-private final class MockSecureStorage: SecureStorage {
+private final class MockSecureStorage: SecureStorage, @unchecked Sendable {
     private var storage = [String: Any]()
+    private let lock = NSLock()
     
     func saveString(_ value: String, forKey key: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
         storage[key] = value
     }
     
     func getString(forKey key: String) throws -> String? {
+        lock.lock()
+        defer { lock.unlock() }
         return storage[key] as? String
     }
     
     func saveData(_ data: Data, forKey key: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
         storage[key] = data
     }
     
     func getData(forKey key: String) throws -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
         return storage[key] as? Data
     }
     
     func delete(forKey key: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
         storage.removeValue(forKey: key)
     }
 }
