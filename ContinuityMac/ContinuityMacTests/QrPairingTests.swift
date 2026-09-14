@@ -1,6 +1,8 @@
 import Testing
 import Foundation
 import SwiftUI
+import Combine
+import CryptoKit
 @testable import ContinuityMac
 
 // MARK: - Mock Identity Manager
@@ -42,17 +44,104 @@ private final class MockIdentityManager: IdentityManager {
     }
 }
 
+// MARK: - Stub Crypto Service
+/// In-memory CryptoKit implementation: no Keychain access.
+private final class StubCryptoService: CryptoService, @unchecked Sendable {
+    private let signingKey = Curve25519.Signing.PrivateKey()
+
+    func getOrCreateLongTermPublicKey() throws -> String {
+        signingKey.publicKey.rawRepresentation.base64EncodedString()
+    }
+
+    func getOrCreateLongTermPublicKeyRaw() throws -> Data {
+        signingKey.publicKey.rawRepresentation
+    }
+
+    func generateEphemeralKeyPair() throws -> (privateKey: Curve25519.KeyAgreement.PrivateKey, publicKey: Data) {
+        let privateKey = Curve25519.KeyAgreement.PrivateKey()
+        return (privateKey, privateKey.publicKey.rawRepresentation)
+    }
+
+    func generateNonce() -> Data {
+        SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+    }
+
+    func agreeSessionKey(
+        privateKey: Curve25519.KeyAgreement.PrivateKey,
+        peerPublicKey: Data,
+        hkdfInfo: Data
+    ) throws -> SymmetricKey {
+        let peer = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerPublicKey)
+        let secret = try privateKey.sharedSecretFromKeyAgreement(with: peer)
+        return secret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: Data(), sharedInfo: hkdfInfo, outputByteCount: 32)
+    }
+
+    func sign(data: Data) throws -> Data {
+        try signingKey.signature(for: data)
+    }
+
+    func verify(signature: Data, for data: Data, publicKey: Data) -> Bool {
+        guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: publicKey) else { return false }
+        return key.isValidSignature(signature, for: data)
+    }
+
+    func hmacSha256(key: SymmetricKey, data: Data) -> Data {
+        Data(HMAC<SHA256>.authenticationCode(for: data, using: key))
+    }
+
+    func constantTimeEquals(_ a: Data, _ b: Data) -> Bool {
+        a.count == b.count && zip(a, b).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
+    }
+
+    func signChallenge(_ challenge: Data) throws -> String {
+        try sign(data: challenge).base64EncodedString()
+    }
+
+    func verifyEd25519Signature(on challenge: Data, signatureBase64: String, publicKeyEd25519Base64: String) -> Bool {
+        guard let signature = Data(base64Encoded: signatureBase64),
+              let publicKey = Data(base64Encoded: publicKeyEd25519Base64) else { return false }
+        return verify(signature: signature, for: challenge, publicKey: publicKey)
+    }
+}
+
+// MARK: - Stub Pairing Service
+/// Records pairing mode only: no BLE advertising.
+@MainActor
+private final class StubPairingService: PairingService {
+    private let stateSubject = CurrentValueSubject<PairingState, Never>(.idle)
+
+    var pairingStatePublisher: AnyPublisher<PairingState, Never> {
+        stateSubject.eraseToAnyPublisher()
+    }
+
+    var isPairingModeActive = false
+
+    func initiatePairing() { isPairingModeActive = true }
+    func cancelPairing() { isPairingModeActive = false }
+    func processIncomingFrame(centralId: UUID, frame: ProtocolFrame) {}
+    func handleCentralDisconnected(centralId: UUID) {}
+}
+
 // MARK: - Test Suite
 @Suite("QrPairingViewModel Tests")
 @MainActor
 struct QrPairingTests {
     private let mockIdentityManager: MockIdentityManager
-    
+
     init() {
         let mock = MockIdentityManager()
+        let cryptoService = StubCryptoService()
+        let pairingService = StubPairingService()
         self.mockIdentityManager = mock
+        // The test host skips AppDIContainer, so register every dependency QrPairingViewModel injects.
         DependencyContainer.shared.register(IdentityManager.self) {
             mock
+        }
+        DependencyContainer.shared.register(CryptoService.self) {
+            cryptoService
+        }
+        DependencyContainer.shared.register(PairingService.self) {
+            pairingService
         }
         DependencyContainer.shared.clearCache()
     }
